@@ -29,14 +29,14 @@ def _prune_stale_clients(current_time: float) -> None:
             del _request_log[ip_address]
 
 
-def _evict_oldest_client() -> None:
-    """Keep the client map bounded when a new address reaches capacity."""
-    if _request_log:
-        oldest_ip = min(
-            _request_log,
-            key=lambda ip: _request_log[ip][-1] if _request_log[ip] else float("-inf"),
+def _ensure_client_capacity(client_ip: str) -> None:
+    """Reject new IP buckets when capacity is reached; preserve active limits."""
+    if client_ip not in _request_log and len(_request_log) >= MAX_TRACKED_IPS:
+        raise HTTPException(
+            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+            detail="Rate limiter is temporarily at capacity. Please retry shortly.",
+            headers={"Retry-After": str(RATE_LIMIT_WINDOW)},
         )
-        del _request_log[oldest_ip]
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
@@ -54,9 +54,7 @@ class RateLimitMiddleware(BaseHTTPMiddleware):
             _prune_stale_clients(current_time)
             _last_cleanup = current_time
 
-        if client_ip not in _request_log and len(_request_log) >= MAX_TRACKED_IPS:
-            _evict_oldest_client()
-
+        _ensure_client_capacity(client_ip)
         recent = [
             ts for ts in _request_log.get(client_ip, [])
             if current_time - ts < RATE_LIMIT_WINDOW
