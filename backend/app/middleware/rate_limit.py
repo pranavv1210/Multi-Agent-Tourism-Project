@@ -12,50 +12,67 @@ from typing import Callable
 from fastapi import Request, HTTPException, status
 from starlette.middleware.base import BaseHTTPMiddleware
 
-# Configuration
-RATE_LIMIT_REQUESTS = 30  # requests
-RATE_LIMIT_WINDOW = 60    # seconds (1 minute)
-
-# In-memory storage: {ip_address: [(timestamp, ...), ...]}
+RATE_LIMIT_REQUESTS = 30
+RATE_LIMIT_WINDOW = 60
+MAX_TRACKED_IPS = 5000
 _request_log: dict[str, list[float]] = defaultdict(list)
+_last_cleanup = 0.0
+
+
+def _prune_stale_clients(current_time: float) -> None:
+    """Remove expired timestamps and client buckets from the in-memory log."""
+    for ip_address, timestamps in list(_request_log.items()):
+        recent = [ts for ts in timestamps if current_time - ts < RATE_LIMIT_WINDOW]
+        if recent:
+            _request_log[ip_address] = recent
+        else:
+            del _request_log[ip_address]
+
+
+def _evict_oldest_client() -> None:
+    """Keep the client map bounded when a new address reaches capacity."""
+    if _request_log:
+        oldest_ip = min(
+            _request_log,
+            key=lambda ip: _request_log[ip][-1] if _request_log[ip] else float("-inf"),
+        )
+        del _request_log[oldest_ip]
 
 
 class RateLimitMiddleware(BaseHTTPMiddleware):
-    """Rate limiting middleware using sliding window counter."""
+    """Rate limiting middleware using a sliding window counter."""
 
     async def dispatch(self, request: Request, call_next: Callable):
-        """Check rate limit before processing request."""
-        # Skip rate limiting for health endpoint and OPTIONS requests
+        global _last_cleanup
         if request.url.path == "/health" or request.method == "OPTIONS":
             return await call_next(request)
 
         client_ip = request.client.host if request.client else "unknown"
         current_time = time.time()
-        
-        # Clean old requests outside the window
-        _request_log[client_ip] = [
-            ts for ts in _request_log[client_ip]
+
+        if current_time - _last_cleanup >= RATE_LIMIT_WINDOW:
+            _prune_stale_clients(current_time)
+            _last_cleanup = current_time
+
+        if client_ip not in _request_log and len(_request_log) >= MAX_TRACKED_IPS:
+            _evict_oldest_client()
+
+        recent = [
+            ts for ts in _request_log.get(client_ip, [])
             if current_time - ts < RATE_LIMIT_WINDOW
         ]
-        
-        # Check if limit exceeded
-        if len(_request_log[client_ip]) >= RATE_LIMIT_REQUESTS:
+        if len(recent) >= RATE_LIMIT_REQUESTS:
             raise HTTPException(
                 status_code=status.HTTP_429_TOO_MANY_REQUESTS,
                 detail=f"Rate limit exceeded. Maximum {RATE_LIMIT_REQUESTS} requests per {RATE_LIMIT_WINDOW} seconds.",
-                headers={"Retry-After": str(RATE_LIMIT_WINDOW)}
+                headers={"Retry-After": str(RATE_LIMIT_WINDOW)},
             )
-        
-        # Log this request
-        _request_log[client_ip].append(current_time)
-        
-        # Process request
+
+        recent.append(current_time)
+        _request_log[client_ip] = recent
         response = await call_next(request)
-        
-        # Add rate limit headers
-        remaining = RATE_LIMIT_REQUESTS - len(_request_log[client_ip])
+        remaining = RATE_LIMIT_REQUESTS - len(recent)
         response.headers["X-RateLimit-Limit"] = str(RATE_LIMIT_REQUESTS)
         response.headers["X-RateLimit-Remaining"] = str(remaining)
         response.headers["X-RateLimit-Reset"] = str(int(current_time + RATE_LIMIT_WINDOW))
-        
         return response
